@@ -1,0 +1,185 @@
+library(TissueEnrich)
+library(GSEABase)
+library(SummarizedExperiment)
+library(org.Hs.eg.db)
+library(clusterProfiler)
+library(tidyverse)
+library(patchwork)
+library(cowplot)
+
+
+###functional enrichment
+#load df proteomics for the complete results of proteomic linear regression, with cols of (protein names, p values, log2FC)
+proteomics <- proteomics %>%
+  filter(!is.na(EntrezGeneSymbol),
+         !is.na(p_value),
+         !is.na(log2FC)) %>%
+  mutate(rank_score = sign(log2FC) * (-log10(p_value)))
+
+gene_list_all <- proteomics$rank_score
+names(gene_list_all) <- proteomics$EntrezGeneSymbol
+
+#average ranking scores across aptamers mapping to the same gene symbol
+if (any(duplicated(names(gene_list_all)))) {
+  gene_list_avg <- tapply(gene_list_all, names(gene_list_all), mean)
+  gene_list_all <- as.numeric(gene_list_avg)
+  names(gene_list_all) <- names(gene_list_avg)
+}
+gene_list <- sort(gene_list_all, decreasing = TRUE)
+
+run_gsea <- function(ont) {
+  set.seed(456)
+  gse <- gseGO(geneList = gene_list,
+               OrgDb = org.Hs.eg.db,
+               ont = ont,
+               keyType = "SYMBOL",
+               minGSSize = 10,
+               maxGSSize = 500,
+               pvalueCutoff = 0.05,
+               eps = 0)
+  gse_sim <- clusterProfiler::simplify(gse, cutoff = 0.7,
+                                       by = 'p.adjust',
+                                       measure = 'Wang',
+                                       semData = NULL)
+  df <- as.data.frame(gse_sim) %>% mutate(catalog = ont)
+  list(gse_sim = gse_sim, df = df)
+}
+
+res_bp <- run_gsea("BP")
+res_cc <- run_gsea("CC")
+res_mf <- run_gsea("MF")
+go_bp <- res_bp$df
+go_cc <- res_cc$df
+go_mf <- res_mf$df
+
+go_all <- bind_rows(go_bp, go_cc, go_mf) %>%
+  filter(!is.na(core_enrichment), str_detect(core_enrichment, "/"))
+FC_term <- go_all$Description
+go_top15 <- go_all %>%
+  arrange(pvalue) %>%
+  slice_head(n = 15)
+
+table(go_all$catalog)
+write.csv(go_all,
+          "results/go_all.csv",
+          row.names = FALSE)
+write.csv(go_top15, 
+          "results/go_top15.csv",
+          row.names = FALSE)
+
+###bar plots
+#conduct the same enrichment process on the olink and somascan cohort
+#load df sc_top15 and ol_top15
+plot_bar <- function(df, title) {
+  ggplot(df, aes(
+    x = -log10(p.adjust),
+    y = reorder(Description, -log10(p.adjust)),
+    fill = NES > 0
+  )) +
+    geom_col() +
+    scale_fill_manual(
+      values = c("TRUE" = "#EE95BC",
+                 "FALSE" = "#86BCE8"),
+      labels = c("TRUE" = "NES > 0",
+                 "FALSE" = "NES < 0"),
+      name = NULL
+    ) +
+    labs(
+      title = title,
+      x = "-log10(FDR)",
+      y = NULL
+    ) +
+    theme_bw()
+}
+
+p_sc <- plot_bar(sc_top15, "SomaScan")
+p_ol <- plot_bar(ol_top15, "Olink")
+p_combined <- p_sc | p_ol
+
+ggsave("results/bar_GO_combined.pdf",
+       p_combined, width = 15, height = 10)
+
+
+
+###cell-type enrichment
+#load df marker for downloaded cell-type marker genes, and proteomics for linear regression results
+colnames(marker) <- c("celltype",'marker_genes')
+marker_split <- separate_rows(marker, marker_genes, sep = ",")
+marker_split$marker_genes <- trimws(marker_split$marker_genes)
+colnames(marker_split)[colnames(marker_split) == "marker_genes"] <- "Gene"
+
+background_pro <- unique(proteomics$EntrezGeneSymbol)
+
+marker_long_filtered <- marker_split %>%
+  filter(Gene %in% background_pro)
+celltype_counts <- marker_long_filtered %>%
+  group_by(celltype) %>%
+  summarise(n_genes_detected = n()) %>%
+  arrange(desc(n_genes_detected))
+celltype_keep <- celltype_counts$celltype[celltype_counts$n_genes_detected >= 10]
+
+marker_long_filtered <- marker_long_filtered %>%
+  filter(celltype %in% celltype_keep)
+
+#GSEA
+# GSEA using the ranked gene list generated above
+
+set.seed(456)
+colnames(marker_long_filtered) <- c("Term", "Gene")
+gsea_cell <- GSEA(geneList = gene_list,
+                  TERM2GENE = marker_long_filtered,
+                  pvalueCutoff = 1,
+                  minGSSize = 5,
+                  maxGSSize = 500,
+                  eps = 0)
+gsea_df <- as.data.frame(gsea_cell)
+
+write.csv(gsea_df,"results/celltype_GSEA.csv")
+
+
+
+###tissue enrichment
+#load df interest_pro, with cols of (protein names,cohen's d,log2FC,FDR-P)
+#load df proteomics, with cols of (all protein names), serving as background
+interest_gene <- unique(na.omit(interest_pro$target)) 
+background_gene <- unique(proteomics$EntrezGeneSymbol)
+
+geneset_int <- GeneSet(geneIds = interest_gene,
+                       organism = "Homo Sapiens",
+                       geneIdType = SymbolIdentifier())
+geneset_background <- GeneSet(geneIds = background_gene,
+                              organism = "Homo Sapiens",
+                              geneIdType = SymbolIdentifier())
+output_intgene <- teEnrichment(inputGenes = geneset_int,backgroundGenes = geneset_background)
+seEnrichmentOutput<-output_intgene[[1]]
+enrichmentOutput<-setNames(data.frame(assay(seEnrichmentOutput),row.names = rowData(seEnrichmentOutput)[,1]), colData(seEnrichmentOutput)[,1])
+enrichmentOutput$Tissue <- row.names(enrichmentOutput)
+
+write.csv(enrichmentOutput, "results/te_output1.csv", row.names = FALSE)
+
+
+###plot for tissue and cell-type enrichment
+# load df tissue_SC and tissue_olink for enrichment results of HS and UKB interest pro
+plot_tissue <- function(df, title = NULL) {
+  tissue_sig <- df %>%
+    filter(Log10PValue > 1.3)
+  
+  ggplot(tissue_sig, aes(
+    x = fold.change,
+    y = reorder(Tissue, -Log10PValue)
+  )) +
+    geom_col(fill = "#9B82BE") +
+    labs(
+      title = title,
+      x = "Fold Change",
+      y = NULL
+    ) +
+    theme_bw()
+}
+
+p_olink <- plot_tissue(tissue_olink, "Olink")
+p_somascan <- plot_tissue(tissue_SC, "SomaScan")
+p_combined <- p_olink | p_somascan
+
+ggsave("results/tissue_enrichment_combined.pdf",
+       p_combined, width = 10, height = 3)
