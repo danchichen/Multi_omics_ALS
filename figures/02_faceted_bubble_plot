@@ -1,0 +1,208 @@
+library(tidyverse)
+library(grid)
+
+###prepare cell-type GSEA results for all muscle cells, myofibres, muscs, schwann and fibroblasts
+#perform cell-type GSEA separately for the discovery and validation cohorts.
+#load gsea_olink and gsea_sc for each cell-type category.
+prepare_plot_data <- function(gsea_olink, gsea_sc) {
+  gsea_olink <- gsea_olink[order(gsea_olink$pvalue), ]
+  # Retain cell types with nominal P < 0.05 in either cohort
+  sig_cells <- bind_rows(
+    gsea_sc %>% filter(pvalue < 0.05),
+    gsea_olink %>% filter(pvalue < 0.05)
+  ) %>%
+    distinct(Description) %>%
+    pull(Description)
+  plot_data <- bind_rows(
+    gsea_sc %>% mutate(source = "sc_pro"),
+    gsea_olink %>% mutate(source = "olink_pre")
+  ) %>%
+    filter(Description %in% sig_cells) %>%
+    mutate(
+      sig_status = case_when(
+        p.adjust < 0.05 ~ "FDR_sig",
+        pvalue < 0.05 ~ "nominal_sig",
+        TRUE ~ "not_sig"
+      ),
+      nominal_sig = ifelse(
+        pvalue < 0.05,
+        "Significant",
+        "Non-significant"
+      ),
+      log10p = -log10(p.adjust)
+    )
+  return(plot_data)
+}
+
+plot_data_mus <- prepare_plot_data(gsea_olink_mus, gsea_sc_mus)
+plot_data_mf <- prepare_plot_data(gsea_olink_mf, gsea_sc_mf)
+
+plot_data_musc <- prepare_plot_data(gsea_olink_musc, gsea_sc_musc)
+plot_data_sch <- prepare_plot_data(gsea_olink_sch, gsea_sc_sch)
+
+plot_data_combined <- bind_rows(
+  plot_data_mus  %>% mutate(category = "Major Cells"),
+  plot_data_mf   %>% mutate(category = "Myofiber"),
+  plot_data_musc %>% mutate(category = "MuSC"),
+  plot_data_sch  %>% mutate(category = "Schwann&Fibro")
+) %>%
+  mutate(
+    category = factor(
+      category,
+      levels = c(
+        "Major Cells", "Myofiber",
+        "MuSC", "Schwann&Fibro"
+      )
+    ),
+    source = factor(
+      source,
+      levels = c("olink_pre", "sc_pro"),
+      labels = c("UKB", "HUASHAN")
+    ),
+    Description_label = as.character(ID)
+  )
+
+plot_data_combined <- plot_data_combined %>%
+  group_by(category, Description_label) %>%
+  mutate(
+    p_olink = if (any(source == "UKB")) {
+      min(pvalue[source == "UKB"], na.rm = TRUE)
+    } else {
+      Inf
+    }
+  ) %>%
+  ungroup()
+
+plot_data_combined <- plot_data_combined %>%
+  arrange(category, desc(p_olink), Description_label) %>%
+  mutate(
+    cell_label = paste(category, Description_label, sep = "___"),
+    cell_label = factor(cell_label, levels = unique(cell_label))
+  )
+
+
+###faceted bubble plot
+GeomPointLinetype <- ggproto(
+  "GeomPointLinetype",
+  GeomPoint,
+  default_aes = aes(
+    shape = 21,
+    colour = "black",
+    fill = NA,
+    size = 1.5,
+    alpha = NA,
+    stroke = 0.5,
+    linetype = 1
+  ),
+  
+  draw_panel = function(data, panel_params, coord,
+                        na.rm = FALSE) {
+    coords <- coord$transform(data, panel_params)
+    grid::pointsGrob(
+      x = coords$x,
+      y = coords$y,
+      pch = coords$shape,
+      gp = grid::gpar(
+        col = scales::alpha(coords$colour, coords$alpha),
+        fill = scales::alpha(coords$fill, coords$alpha),
+        fontsize = coords$size * ggplot2::.pt +
+          coords$stroke * ggplot2::.stroke / 2,
+        lwd = coords$stroke * ggplot2::.stroke / 2,
+        lty = coords$linetype
+      )
+    )
+  },
+
+  draw_key = function(data, params, size) {
+    grid::pointsGrob(
+      x = 0.5,
+      y = 0.5,
+      pch = 21,
+      gp = grid::gpar(
+        col = data$colour,
+        fill = data$fill,
+        fontsize = data$size * ggplot2::.pt,
+        lwd = data$stroke * ggplot2::.stroke / 2,
+        lty = data$linetype
+      )
+    )
+  }
+)
+
+geom_point_linetype <- function(mapping = NULL,
+                                data = NULL, ...) {
+  layer(
+    geom = GeomPointLinetype,
+    stat = "identity",
+    position = "identity",
+    mapping = mapping,
+    data = data,
+    params = list(na.rm = FALSE, ...)
+  )
+}
+
+
+
+###bubble plot
+p <- ggplot(
+  plot_data_combined,
+  aes(
+    x = source,
+    y = cell_label,
+    size = log10p,
+    fill = NES
+  )
+) +
+  geom_point_linetype(
+    aes(linetype = nominal_sig),
+    shape = 21,
+    color = "black",
+    stroke = 0.6,
+    alpha = 0.8
+  ) +
+  geom_text(
+    data = plot_data_combined %>%
+      filter(p.adjust < 0.05),
+    aes(label = "*"),
+    size = 4,
+    show.legend = FALSE
+  ) +
+  scale_linetype_manual(
+    values = c(
+      "Significant" = "solid",
+      "Non-significant" = "dashed"
+    ),
+    labels = c(
+      "Significant" = "P < 0.05",
+      "Non-significant" = "P >= 0.05"
+    ),
+    name = "Nominal P"
+  ) +
+  scale_fill_gradient2(
+    low = "blue",
+    mid = "white",
+    high = "red",
+    midpoint = 0,
+    name = "NES"
+  ) +
+  scale_size_continuous(
+    range = c(3, 10),
+    name = "-log10(FDR)"
+  ) +
+  scale_y_discrete(
+    labels = function(x) sub("^.*?___", "", x)
+  ) +
+  facet_wrap(
+    ~ category,
+    scales = "free_y",
+    ncol = 2
+  ) +
+  labs(x = NULL, y = NULL) +
+  theme_bw()
+
+ggsave(
+  "results/GSEA_bubble_plot.pdf",
+  plot = p,
+  width = 10,
+  height = 12
+)
