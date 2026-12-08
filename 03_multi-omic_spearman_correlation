@@ -1,0 +1,155 @@
+library(dplyr)
+library(ppcor)
+library(ComplexHeatmap)
+library(circlize)
+library(grid)
+
+
+###prepare multi-omic features
+#load interest omic features: pro_int, clin_int, pheno_int, with cols (feature, type)
+#load df protein, clinical, phenotype for full omic data, with cols (eid, and feat values)
+all_int <- na.omit(rbind(pro_int, clin_int, pheno_int))
+feature <- unique(all_int$feature_name)
+
+all_feature <- merge(merge(protein, clinical, by = "eid"),phenotype,by = "eid")
+all_feature <- all_feature %>%
+  select(eid, all_of(feature))
+
+feature_names <- setdiff(colnames(all_feature), "eid")
+n_feat <- length(feature_names)
+
+###partial Spearman correlation
+#load df match_pro with cols (eid, and all covariates needed)
+covariates <- c(
+  "age", "sex", "Ethnic", "centre", "education",
+  "Townsend", "BMI", "Smoking", "Alcohol", "fastingtime"
+)
+df <- all_feature %>%
+  inner_join(match_pro, by = "eid")
+
+#encode categorical covariates
+df <- df %>%
+  mutate(across(
+    c(sex, Ethnic, centre, education, Smoking, Alcohol),
+    as.factor
+  ))
+
+#initialize correlation and P-value matrices
+cor_mat <- p_mat <- matrix(
+  NA_real_,
+  nrow = n_feat,
+  ncol = n_feat,
+  dimnames = list(feature_names, feature_names)
+)
+
+#calculate partial Spearman correlation
+partial_spearman <- function(var1, var2, data, covs) {
+  dat <- data[, c(var1, var2, covs), drop = FALSE]
+  dat <- dat[complete.cases(dat), ]
+  #encode categorical covariates as dummy variables
+  z <- model.matrix(
+    ~ .,
+    data = dat[, covs, drop = FALSE]
+  )[, -1, drop = FALSE]
+  
+  if (nrow(dat) <= ncol(z) + 2) {
+    return(c(r = NA, p = NA))
+  }
+  
+  res <- tryCatch(
+    ppcor::pcor.test(
+      dat[[var1]],
+      dat[[var2]],
+      z,
+      method = "spearman"
+    ),
+    error = function(e) NULL
+  )
+  
+  if (is.null(res)) {
+    return(c(r = NA, p = NA))
+  }
+  
+  c(r = res$estimate, p = res$p.value)
+}
+
+#pairwise correlation analysis
+for (i in 1:(n_feat - 1)) {
+  for (j in (i + 1):n_feat) {
+    
+    res <- partial_spearman(
+      feature_names[i],
+      feature_names[j],
+      df,
+      covariates
+    )
+    
+    cor_mat[i, j] <- cor_mat[j, i] <- res["r"]
+    p_mat[i, j] <- p_mat[j, i] <- res["p"]
+  }
+}
+
+diag(cor_mat) <- 1
+
+p_adj_mat <- p_mat
+p_adj_mat[lower.tri(p_adj_mat)] <- p.adjust(
+  p_mat[lower.tri(p_mat)],
+  method = "BH"
+)
+p_adj_mat[upper.tri(p_adj_mat)] <-
+  t(p_adj_mat)[upper.tri(p_adj_mat)]
+
+write.csv(cor_mat, "results/partial_spearman_cor.csv")
+write.csv(p_adj_mat, "results/partial_spearman_padj.csv")
+
+
+###correlation heatmap
+col_fun <- colorRamp2(
+  c(-1, 0, 1),
+  c("#1A237E", "white", "#83161B")
+)
+
+ht <- Heatmap(
+  cor_mat,
+  name = "Spearman r",
+  col = col_fun,
+  cluster_rows = TRUE,
+  cluster_columns = TRUE,
+  clustering_distance_rows = function(x) as.dist(1 - abs(x)),
+  clustering_distance_columns = function(x) as.dist(1 - abs(x)),
+  clustering_method_rows = "complete",
+  clustering_method_columns = "complete",
+  rect_gp = gpar(col = "black", lwd = 0.5),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    
+    p <- p_adj_mat[i, j]
+    
+    if (!is.na(p) && p < 0.05) {
+      stars <- if (p < 0.001) "***" else if (p < 0.01) "**" else "*"
+      
+      grid.text(
+        stars,
+        x, y,
+        gp = gpar(fontsize = 8, col = "black")
+      )
+    }
+  },
+  row_names_gp = gpar(fontsize = 8),
+  column_names_gp = gpar(fontsize = 8),
+  heatmap_legend_param = list(
+    title = "Spearman r"
+  )
+)
+
+pdf(
+  "results/partial_spearman_heatmap.pdf",
+  width = 14,
+  height = 14
+)
+
+draw(
+  ht,
+  column_title = "Correlation analysis of ALS-associated features"
+)
+
+dev.off()
