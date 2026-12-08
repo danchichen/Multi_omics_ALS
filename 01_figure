@@ -1,0 +1,128 @@
+library(readxl)
+library(data.table)
+library(eulerr)
+library(ggplot2)
+library(ggrepel)
+library(dplyr)
+
+### cohort comparison
+#load the pre- and post- proteomic results after linear regression
+#df result_pre for pre, and result_post for post
+
+result_pre <- result_pre %>%
+  rename(cohend_OL = cohen_d,
+    log2FC_OL = log2FC)
+
+result_post <- result_post %>%
+  rename(cohend_SC = cohen_d,
+    log2FC_SC = log2FC,
+    proteins = EntrezGeneSymbol)
+
+effect_cp <- merge(
+  result_post[, c("proteins", "cohend_SC", "log2FC_SC")],
+  result_pre[, c("proteins", "cohend_OL", "log2FC_OL")],
+  by = "proteins"
+)
+effect_cp$color_group <- ifelse(
+  effect_cp$log2FC_SC > 0 & effect_cp$log2FC_OL > 0, "both_up",
+  ifelse(
+    effect_cp$log2FC_SC < 0 & effect_cp$log2FC_OL < 0, "both_down", "opposite"
+  )
+)
+
+pearson_test <- cor.test(effect_cp$log2FC_SC, 
+                         effect_cp$log2FC_OL, 
+                         method = "pearson", 
+                         use = "complete.obs")
+spearman_test <- cor.test(effect_cp$log2FC_SC, 
+                          effect_cp$log2FC_OL, 
+                          method = "spearman", 
+                          use = "complete.obs")
+
+concordant <- sum(sign(effect_cp$log2FC_SC) == sign(effect_cp$log2FC_OL), na.rm = TRUE)
+total <- nrow(effect_cp)
+concordance_rate <- concordant / total * 100
+
+annotation_text <- paste0(
+  "r = ", sprintf("%.3f", pearson_test$estimate), 
+  " (p = ", format(pearson_test$p.value, scientific = FALSE, digits = 2), ")\n",
+  "ρ = ", sprintf("%.3f", spearman_test$estimate), 
+  " (p = ", format(spearman_test$p.value, scientific = FALSE, digits = 2), ")\n",
+  "Concordance = ", sprintf("%.1f", concordance_rate), "%"
+)
+
+p <- ggplot(effect_cp, aes(x = log2FC_OL, y = log2FC_SC)) +
+annotate("rect", 
+         xmin = 0, xmax = Inf, 
+         ymin = 0, ymax = Inf,
+         fill = "red", alpha = 0.15) +
+annotate("rect", 
+         xmin = -Inf, xmax = 0, 
+         ymin = -Inf, ymax = 0,
+         fill = "blue", alpha = 0.15) +
+geom_point(aes(color = color_group), size = 3.5, alpha = 0.7) +
+geom_text_repel(aes(label = proteins),color = "black",
+                size = 3.5, 
+                max.overlaps = 15, 
+                show.legend = FALSE) +
+geom_vline(xintercept = 0, linetype = "dashed", color = "grey50", linewidth = 0.3) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey50", linewidth = 0.3) +
+scale_color_manual(
+  values = c("both_up" = "red", "both_down" = "blue", "opposite" = "grey")
+) +
+labs(x = "log2FC (Olink)", y = "log2FC (SomaScan)") +
+annotate("text", 
+         x = -0.3, y = max(effect_cp$log2FC_SC, na.rm = TRUE) * 0.85, 
+         label = annotation_text,
+         size = 3.5, color = "black",
+         fontface = "plain", hjust = 0) +
+theme_bw() +
+  theme(
+    legend.position = "none",
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.title = element_text(size = 14),
+    axis.text = element_text(size = 12),
+    panel.border = element_rect(color = "black", linewidth = 0.5),
+    axis.line = element_line(color = "black", linewidth = 0.3),
+    axis.ticks = element_line(color = "black")
+  )
+ggsave(
+  filename = "results/correlation.pdf",
+  plot = p,
+  device = cairo_pdf,
+  width = 4.5,
+  height = 4.2
+)
+
+
+
+### SC7k vs 11k venn plot
+#load full proteomic assay for somascan 7k and 11k
+#df sevenk_anot for 7k and pro_item for 11k
+
+HS_diff <- read.csv('interest_pro.csv')
+HS_diff <- merge(HS_diff,
+  pro_item[, c("AptName", "SeqId")],
+  by = "AptName")
+seq_HS <- unique(HS_diff$SeqId)
+seq_sevenk   <- unique(sevenk_anot$SeqId)
+seq_pro      <- unique(pro_item$SeqId)
+
+set_list <- list(HUASHAN = seq_HS,
+  SC_7k   = seq_sevenk,
+  SC_11k  = seq_pro)
+fit <- euler(set_list)
+
+pdf("results/venn_euler.pdf", width = 4, height = 3)
+plot(fit,
+     fills = list(fill = c("red", "#9BC4E8", "#ff6565"), 
+                  alpha = c(0.6, 1, 0.4)),
+     labels = list(cex = 0.7),
+     edges = list(lwd = 0.6),
+     quantities = list(type = c("counts", "percent"),
+                       cex = 0.6,
+                       font = 1))
+
+# 关闭设备
+dev.off()
