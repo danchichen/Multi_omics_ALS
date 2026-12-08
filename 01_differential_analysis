@@ -1,0 +1,241 @@
+library(readxl)
+library(dplyr)
+library(MatchIt)
+library(tableone)
+library(data.table)
+library(broom)
+library(ggplot2)
+library(ggrepel)
+dir.create("results", showWarnings = FALSE, recursive = TRUE)
+
+###cohort matching
+# Input data contain eligible pre-diagnostic ALS cases, healthy controls, and baseline covariates.
+dat <- read_excel("data/ukb_matching_input.xlsx")
+dat <- dat %>%
+  mutate(
+    across(
+      c(sex, Ethnic, centre, education, Smoking, Alcohol),
+      ~ factor(na_if(as.character(.x), "NaN"))
+    ),
+    across(c(age, BMI, Townsend), as.numeric)
+  )
+dat <- dat[complete.cases(dat), ]
+
+#Nearest-neighbor Mahalanobis distance matching
+m.out <- matchit(
+  group ~ education + BMI + Townsend,
+  data = dat,
+  method = "nearest",
+  distance = "mahalanobis",
+  ratio = 5,
+  exact = ~ age + sex + Ethnic + Smoking + Alcohol
+)
+summary(m.out, un = FALSE)
+
+#Extract matched participants
+matched_data <- match.data(m.out)
+
+write.csv(
+  matched_data,
+  "results/matched_ALS.csv",
+  row.names = FALSE
+)
+
+
+###demographic characteristics
+dat <- read.csv("results/matched_ALS.csv")
+
+#Recode categorical variables
+dat <- dat %>%
+  mutate(
+    sex = factor(
+      sex,
+      levels = c(0, 1),
+      labels = c("Female", "Male")
+    ),
+    Ethnic = factor(
+      Ethnic,
+      levels = c(6, 1001, 4001),
+      labels = c("Other", "White", "Black")
+    ),
+    Smoking = factor(
+      Smoking,
+      levels = c(0, 1, 2),
+      labels = c("Never", "Previous", "Current")
+    ),
+    Alcohol = factor(
+      Alcohol,
+      levels = c(0, 1, 2),
+      labels = c("Never", "Previous", "Current")
+    ),
+    group = factor(
+      group,
+      levels = c(FALSE, TRUE),
+      labels = c("Healthy control", "ALS patients")
+    )
+  )
+vars <- c(
+  "sex", "age", "Ethnic", "Townsend",
+  "BMI", "Smoking", "Alcohol"
+)
+cat_vars <- c(
+  "sex", "Ethnic", "Smoking", "Alcohol"
+)
+tab1 <- CreateTableOne(
+  vars = vars,
+  factorVars = cat_vars,
+  strata = "group",
+  data = dat
+)
+tab1_output <- print(
+  tab1,
+  nonnormal = c("Townsend", "BMI", "age"),
+  showAllLevels = FALSE,
+  catDigits = 1,
+  contDigits = 1,
+  pDigits = 3,
+  quote = FALSE,
+  noSpaces = TRUE,
+  smd = TRUE
+)
+
+write.csv(tab1_output, "results/Table1.csv")
+
+###differential analysis
+omic_data <- fread('omic_feature_data.csv',
+                 data.table = FALSE)
+omic_data$group  <- factor(omic_data$status, levels = c(0, 1),
+                         labels = c("HC", "ALS"))
+omic_data <- omic_data %>%
+  mutate(
+    across(
+      c(sex, Ethnic, centre, education, Smoking, Alcohol),
+      ~ factor(na_if(as.character(.x), "NaN"))
+    ),
+    across(
+      c(age, BMI, Townsend, fastingtime),
+      as.numeric
+    )
+  )
+
+rownames(omic_data) <- omic_data$eid
+
+covariates <- c(
+  "age", "sex", "BMI", "Ethnic", "centre",
+  "Smoking", "Alcohol", "Townsend", "education", "fastingtime")
+protein_names <- setdiff(
+  colnames(omic_data),
+  c("eid", "status", "group", covariates))
+cat("feature numbers：", length(protein_names), "\n")
+
+res <- data.frame(
+  AptName    = protein_names,
+  t_value    = NA_real_,
+  p_value    = NA_real_,
+  cohen_d    = NA_real_,
+  log2FC = NA_real_,
+  n_used     = NA_integer_,
+  stringsAsFactors = FALSE
+)
+
+for (i in seq_along(protein_names)) {
+  p <- protein_names[i]
+  model <- tryCatch(
+    lm(as.formula(paste0(p, "~ group + age + sex + BMI + Ethnic + centre + Smoking + Alcohol + Townsend + education + fastingtime")),
+       data = omic_data, na.action = na.omit),
+    error = function(e) NULL
+  )
+  if (is.null(model)) next
+  s <- summary(model)
+  coef_name <- "groupALS"
+  if (!coef_name %in% rownames(s$coefficients)) next
+  beta  <- coef(model)[coef_name]
+  sigma <- sigma(model)
+  res[i, "t_value"]    <- s$coefficients[coef_name, "t value"]
+  res[i, "p_value"]    <- s$coefficients[coef_name, "Pr(>|t|)"]
+  res[i, "cohen_d"]    <- beta / sigma
+  res[i, "log2FC"] <- beta
+  res[i, "n_used"]     <- nobs(model)
+}
+
+res$FDR_p <- p.adjust(res$p_value, method = "BH")
+interest_pro <- res[res$FDR_p < 0.05, ]
+
+#for phenomics_glm
+# Run this section separately using the corresponding phenotype dataset.
+res <- data.frame(
+  p_value = rep(NA, length(protein_names)),
+  z_value = rep(NA, length(protein_names)),
+  logOR = rep(NA, length(protein_names)),
+  OR = rep(NA, length(protein_names)),
+  OR_lower = rep(NA, length(protein_names)),
+  OR_upper = rep(NA, length(protein_names)),
+  row.names = protein_names
+)
+for (protein_name in protein_names) {
+  formula_str <- paste0("group ~ ", protein_name, " + age + sex + BMI + Ethnic + centre + Smoking + Alcohol + Townsend + education")
+  glm_model <- glm(as.formula(formula_str), data = omic_data, family = binomial, na.action = na.omit)
+  coeffs <- summary(glm_model)$coefficients
+  target_row <- grep(paste0("^", protein_name, "$"), rownames(coeffs))
+  if (length(target_row) > 0) {
+    beta <- coeffs[target_row, "Estimate"]
+    z_val <- coeffs[target_row, "z value"]
+    p_val <- coeffs[target_row, "Pr(>|z|)"]
+    or_val <- exp(beta)
+    # 计算置信区间（profile likelihood）
+    ci <- exp(confint(glm_model, parm = protein_name))
+    res[protein_name, "p_value"] <- p_val
+    res[protein_name, "z_value"] <- z_val
+    res[protein_name, "logOR"] <- beta
+    res[protein_name, "OR"] <- or_val
+    res[protein_name, "OR_lower"] <- ci[1]
+    res[protein_name, "OR_upper"] <- ci[2]
+  }
+}
+
+head(res)
+res$FDR_p <- p.adjust(res$p_value,method="BH",n=length(res$p_value))
+interest_pro <- res[res$FDR_p < 0.05,cbind('OR','OR_lower','OR_upper','FDR_p')]
+
+write.csv(
+  res,
+  "results/complete_diff_results.csv",
+  row.names = FALSE
+)
+write.csv(
+  interest_pro,
+  "results/interest_feat.csv",
+  row.names = FALSE
+)
+
+###volcano plot
+res$color_group <- ifelse(
+  res$FDR_p < 0.05 & res$log2FC > 0, "Up",
+  ifelse(res$FDR_p < 0.05 & res$log2FC < 0, "Down", "NS")
+)
+
+top_proteins <- res %>%
+  arrange(FDR_p) %>%
+  slice_head(n = 20)
+
+p <- ggplot(res, aes(x = log2FC, y = -log10(FDR_p))) +
+  geom_point(aes(color = color_group), alpha = 0.6, size = 2) +
+  scale_color_manual(values = c("Up" = "red", "Down" = "blue", "NS" = "grey")) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey") +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed",
+             color = "black", alpha = 0.5) +
+  geom_text_repel(data = top_proteins,
+                  aes(label = protein),
+                  size = 3.5, max.overlaps = 30,
+                  box.padding = 0.5, point.padding = 0.3,
+                  segment.color = "grey") +
+  labs(x = "log2FC",
+       y = "-log10(FDR_p)") +
+  theme_bw() +
+  theme(legend.position = "none",
+        panel.grid = element_blank(),
+        axis.title = element_text(size = 14),
+        axis.text  = element_text(size = 12))
+p
+
+ggsave(filename = "results/volcano_plot.pdf",plot = p,width = 6,height = 5,units = "in")
