@@ -1,0 +1,148 @@
+library(dplyr)
+library(ggplot2)
+library(UpSetR)
+library(stringr)
+
+dir.create("results", showWarnings = FALSE)
+
+### UpSet plot
+#load association results of ALSFRS, FVC, duration, and site(including selected protein names and aptnames)
+upset_list <- list(
+  ALSFRS = unique(ALSFRS$AptName),
+  FVC = unique(FVC$AptName),
+  site = unique(site$AptName),
+  duration = unique(duration$AptName)
+)
+
+pdf("results/Clinical_upset.pdf", width = 7, height = 5)
+
+upset(
+  fromList(upset_list),
+  nsets = 4,
+  order.by = "freq",
+  mainbar.y.label = "Intersection size",
+  sets.x.label = "Number of proteins"
+)
+
+dev.off()
+
+###functional enrichment lollipop plot
+#load df pathway, with cols of (ONTOLOGY, Description, pvalue)
+#ONTOLOGY indicates the clinical measure and direction, e.g., ALSFRS_up, FVC_down
+plot_df <- pathway %>%
+  mutate(
+    logP = -log10(as.numeric(p.adjust)),
+    analysis = case_when(
+      str_detect(ONTOLOGY, "^ALSFRS") ~ "ALSFRS",
+      str_detect(ONTOLOGY, "^trend") ~ "trend",
+      str_detect(ONTOLOGY, "^FVC") ~ "FVC",
+      str_detect(ONTOLOGY, "^site") ~ "site",
+      TRUE ~ ONTOLOGY
+    ),
+    direction = case_when(
+      str_detect(ONTOLOGY, "up") ~ "up",
+      str_detect(ONTOLOGY, "down") ~ "down",
+      TRUE ~ NA_character_
+    ),
+    analysis = factor(
+      analysis, levels = c("ALSFRS", "trend", "FVC", "site")
+    ),
+    Description = str_to_sentence(Description)
+  ) %>%
+  filter(!is.na(direction)) %>%
+  arrange(analysis, logP) %>%
+  mutate(
+    Description = factor(Description, levels = unique(Description))
+  )
+
+p <- ggplot(plot_df, aes(logP, Description, color = direction)) +
+  geom_segment(aes(x = 0, xend = logP, yend = Description)) +
+  geom_point(size = 3) +
+  facet_grid(analysis ~ ., scales = "free_y") +
+  scale_color_manual(
+    values = c("up" = "#E64B35", "down" = "#4DBBD5")
+  ) +
+  labs(x = expression(-log[10](P)), y = NULL) +
+  theme_bw()
+
+ggsave("results/Clinical_GO_lollipop.pdf", p,
+       width = 7, height = 5)
+
+###pairwise correlation heatmap of clinical measures
+#load df clinical, with cols of (SampleId, ALSFRS, FVC, duration, and site)
+heat_df <- clinical %>%
+  transmute(
+    duration = as.numeric(as.character(duration)),
+    site = as.numeric(as.character(site)),
+    FVC = suppressWarnings(as.numeric(as.character(FVC))),
+    ALSFRS = suppressWarnings(as.numeric(as.character(ALSFRS)))
+  ) %>%
+  filter(
+    !is.na(FVC),
+    !is.na(ALSFRS),
+    duration %in% c(0, 1, 2),
+    site %in% c(1, 2, 3)
+  ) %>%
+  mutate(site = ifelse(site == 1, 1, 0))
+vars <- colnames(heat_df)
+
+#pairwise correlation
+cor_mat <- p_mat <- matrix(
+  NA_real_, length(vars), length(vars),
+  dimnames = list(vars, vars)
+)
+
+diag(cor_mat) <- 1
+diag(p_mat) <- 0
+
+for (pair in combn(vars, 2, simplify = FALSE)) {
+  a <- pair[1]
+  b <- pair[2]
+  ct <- cor.test(
+  heat_df[[a]], heat_df[[b]],
+  method = "spearman",
+  exact = FALSE
+)
+  cor_mat[a, b] <- cor_mat[b, a] <- unname(ct$estimate)
+  p_mat[a, b] <- p_mat[b, a] <- ct$p.value
+}
+
+#heatmap
+plot_df <- as.data.frame(as.table(cor_mat))
+colnames(plot_df) <- c("Var1", "Var2", "r")
+plot_df$p <- as.vector(p_mat)
+
+plot_df <- plot_df %>%
+  mutate(
+    star = case_when(
+      p < 0.001 ~ "***",
+      p < 0.01 ~ "**",
+      p < 0.05 ~ "*",
+      TRUE ~ ""
+    ),
+    label = case_when(
+      Var1 == Var2 ~ "1",
+      match(Var1, vars) > match(Var2, vars) ~ sprintf("%.2f", r),
+      TRUE ~ star
+    ),
+    Var1 = factor(Var1, levels = rev(vars)),
+    Var2 = factor(Var2, levels = vars)
+  )
+
+p_heat <- ggplot(plot_df, aes(Var2, Var1, fill = r)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = label), size = 4) +
+  scale_fill_gradient2(
+    low = "#4DBBD5",
+    mid = "white",
+    high = "#E64B35",
+    midpoint = 0,
+    limits = c(-1, 1),
+    name = "Correlation"
+  ) +
+  labs(x = NULL, y = NULL) +
+  coord_fixed() +
+  theme_minimal()
+
+ggsave("results/Clinical_correlation_heatmap.pdf",
+       p_heat, width = 6, height = 5)
