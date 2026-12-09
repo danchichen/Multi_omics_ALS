@@ -1,0 +1,216 @@
+library(dplyr)
+library(broom)
+library(PMCMRplus)
+library(clusterProfiler)
+library(org.Hs.eg.db)
+
+###data preparation
+#load proteomics, with cols of (SampleId, Age, Sex, batch, and aptamer values)
+#load df clinical, with cols of (SampleId, ALSFRS, FVC, sub, and site)
+#load interest_pro, with cols of (AptName, EntrezGeneSymbol, and EntrezGeneID)
+dat <- merge(proteomics, clinical, by = "SampleId")
+apt_list <- intersect(interest_pro$AptName, colnames(dat))
+
+#ALSFRS
+dat_alsfrs <- dat %>%
+  mutate(ALSFRS = as.numeric(as.character(ALSFRS)))
+#FVC
+dat_fvc <- dat %>%
+  mutate(FVC = suppressWarnings(as.numeric(as.character(FVC)))) %>%
+  filter(!is.na(FVC))
+#disease duration
+dat_duration <- dat %>%
+  filter(sub %in% c(0, 1, 2)) %>%
+  mutate(sub_num = as.numeric(as.character(sub)))
+#site of onset
+dat_site <- dat %>%
+  filter(site %in% c(1, 2, 3)) %>%
+  mutate(
+    site_binary = factor(
+      ifelse(site == 1, "Bulbar", "Limb"),
+      levels = c("Limb", "Bulbar")
+    )
+  )
+
+
+###protein–clinical measure association analysis
+#linear regression
+run_lm <- function(data, variable, term = variable) {
+  res <- lapply(apt_list, function(apt) {
+    fml <- as.formula(paste0(
+      "`", apt, "` ~ ", variable, " + Age + Sex + batch"
+    ))
+    fit <- lm(fml, data = data, na.action = na.exclude)
+    tidy(fit) %>%
+      filter(.data$term == .env$term) %>%
+      mutate(AptName = apt)
+  })
+  bind_rows(res) %>%
+    mutate(p_adj = p.adjust(p.value, method = "BH")) %>%
+    left_join(
+      interest_pro %>%
+        select(AptName, EntrezGeneSymbol, EntrezGeneID),
+      by = "AptName"
+    ) %>%
+    arrange(p.value)
+}
+
+#linear regression for four clinical measures
+lm_alsfrs <- run_lm(dat_alsfrs, "ALSFRS")
+lm_fvc <- run_lm(dat_fvc, "FVC")
+lm_duration <- run_lm(dat_duration, "sub_num")
+lm_site <- run_lm(dat_site, "site_binary", "site_binaryBulbar")
+
+#Spearman correlation for ALSFRS and FVC
+run_spearman <- function(data, variable) {
+  res <- lapply(apt_list, function(apt) {
+    x <- data[[apt]]
+    y <- data[[variable]]
+    ok <- complete.cases(x, y)
+    if (sum(ok) < 10) return(NULL)
+    ct <- cor.test(
+      x[ok], y[ok],
+      method = "spearman",
+      exact = FALSE
+    )
+    data.frame(
+      AptName = apt,
+      rho = unname(ct$estimate),
+      p_spear = ct$p.value
+    )
+  })
+  bind_rows(res) %>%
+    mutate(p_adj_spear = p.adjust(p_spear, method = "BH"))
+}
+
+sp_alsfrs <- run_spearman(dat_alsfrs, "ALSFRS")
+sp_fvc <- run_spearman(dat_fvc, "FVC")
+
+#Cuzick trend test for duration
+res_cuzick <- lapply(apt_list, function(apt) {
+  x <- dat_duration[[apt]]
+  g <- dat_duration$sub_num
+  ok <- complete.cases(x, g)
+  if (sum(ok) < 10) return(NULL)
+  ct <- cuzickTest(
+    x[ok], g[ok],
+    alternative = "two.sided"
+  )
+  data.frame(
+    AptName = apt,
+    p_cuzick = ct$p.value
+  )
+})
+
+res_cuzick <- bind_rows(res_cuzick) %>%
+  mutate(p_adj_cuzick = p.adjust(p_cuzick, method = "BH"))
+
+#Wilcoxon test for onset site
+res_wilcox <- lapply(apt_list, function(apt) {
+  fit <- lm(
+    as.formula(paste0("`", apt, "` ~ Age + Sex + batch")),
+    data = dat_site,
+    na.action = na.exclude
+  )
+  resid_vec <- residuals(fit)
+  wt <- wilcox.test(resid_vec ~ dat_site$site_binary)
+  data.frame(
+    AptName = apt,
+    W_stat = unname(wt$statistic),
+    p_wilcox = wt$p.value
+  )
+})
+
+res_wilcox <- bind_rows(res_wilcox) %>%
+  mutate(p_adj_wilcox = p.adjust(p_wilcox, method = "BH"))
+
+#proteins with nominal P < 0.05 in both tests
+res_alsfrs <- lm_alsfrs %>%
+  inner_join(sp_alsfrs, by = "AptName") %>%
+  filter(
+    p.value < 0.05,
+    p_spear < 0.05,
+    sign(estimate) == sign(rho)
+  )
+res_fvc <- lm_fvc %>%
+  inner_join(sp_fvc, by = "AptName") %>%
+  filter(
+    p.value < 0.05,
+    p_spear < 0.05,
+    sign(estimate) == sign(rho)
+  )
+res_duration <- lm_duration %>%
+  inner_join(res_cuzick, by = "AptName") %>%
+  filter(p.value < 0.05, p_cuzick < 0.05)
+res_site <- lm_site %>%
+  inner_join(res_wilcox, by = "AptName") %>%
+  filter(p.value < 0.05, p_wilcox < 0.05)
+
+write.csv(res_alsfrs, "results/ALSFRS_association.csv", row.names = FALSE)
+write.csv(res_fvc, "results/FVC_association.csv", row.names = FALSE)
+write.csv(res_duration, "results/Duration_association.csv", row.names = FALSE)
+write.csv(res_site, "results/Site_association.csv", row.names = FALSE)
+
+###functional enrichment analysis
+background <- unique(as.character(interest_pro$EntrezGeneID))
+
+get_entrez <- function(genes) {
+  genes <- unique(sub("\\|.*", "", genes))
+  genes <- genes[!is.na(genes) & genes != ""]
+  
+  if (length(genes) == 0) return(character(0))
+  
+  mapped <- bitr(
+    genes,
+    fromType = "SYMBOL",
+    toType = "ENTREZID",
+    OrgDb = org.Hs.eg.db
+  )
+  unique(mapped$ENTREZID)
+}
+
+run_go <- function(res) {
+  gene_groups <- list(
+    all = res$EntrezGeneSymbol,
+    up = res$EntrezGeneSymbol[res$estimate > 0],
+    down = res$EntrezGeneSymbol[res$estimate < 0]
+  )
+  
+  bind_rows(lapply(names(gene_groups), function(group) {
+    entrez <- get_entrez(gene_groups[[group]])
+    if (length(entrez) < 3) return(NULL)
+    bind_rows(lapply(c("BP", "MF", "CC"), function(ont) {
+      ego <- enrichGO(
+        gene = entrez,
+        universe = background,
+        OrgDb = org.Hs.eg.db,
+        ont = ont,
+        pAdjustMethod = "BH",
+        pvalueCutoff = 0.05,
+        qvalueCutoff = 0.2,
+        readable = TRUE
+      )
+      ego <- tryCatch(
+        simplify(
+          ego,
+          cutoff = 0.7,
+          by = "p.adjust",
+          measure = "Wang"
+        ),
+        error = function(e) ego
+      )
+      as.data.frame(ego) %>%
+        mutate(ONTOLOGY = ont, group = .env$group)
+    }))
+  }))
+}
+
+go_alsfrs <- run_go(res_alsfrs)
+go_fvc <- run_go(res_fvc)
+go_duration <- run_go(res_duration)
+go_site <- run_go(res_site)
+
+write.csv(go_alsfrs, "results/ALSFRS_GO.csv", row.names = FALSE)
+write.csv(go_fvc, "results/FVC_GO.csv", row.names = FALSE)
+write.csv(go_duration, "results/Duration_GO.csv", row.names = FALSE)
+write.csv(go_site, "results/Site_GO.csv", row.names = FALSE)
